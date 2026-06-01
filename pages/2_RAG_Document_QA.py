@@ -1,47 +1,30 @@
 """
 pages/2_RAG_Document_QA.py
 --------------------------
-Upload practice documents and ask questions in plain English.
-Gemini reads the documents and answers with citations.
+Upload practice documents, auto-extract financials, and ask questions in plain English.
 
-SUPPORTED UPLOADS:
-  - Tax returns (1120S, 1065) as PDF
-  - QuickBooks P&L as PDF or DOCX
-  - PMS Practice Analysis reports (Eaglesoft, Dentrix, etc.) as PDF
-  - Any financial PDF
-
-TWO FEATURES ON THIS PAGE:
-  1. AUTO-EXTRACT → Pre-fills the valuation form
-     Upload a tax return PDF and click "Extract Financials"
-     → Gemini reads line numbers from DAP_FIELD_MAP and returns a JSON
-     → Saves to st.session_state["prefilled_financials"][year]
-     → User can go to the Valuation page and values are pre-populated
-
-  2. Q&A CHAT
-     Upload one or more documents, then ask anything:
-     - "What was lab fee % in 2022?"
-     - "Is the collection rate healthy?"
-     - "How does 2023 revenue compare to 2022?"
-     - "What are the biggest overhead drivers?"
-
-HOW TO TEST:
-  1. Run the app: streamlit run Home.py → navigate to "RAG Document Q&A"
-  2. Upload any dental P&L PDF
-  3. Click "Summarize Documents" — should get a 3–5 bullet summary
-  4. Type "What is net income?" in the chat box — should return a dollar figure
-  5. Click "Extract Financials" — should return a JSON dict of line items
-
-WITHOUT A PDF:
-  Paste text directly into the "Paste document text" expander as a fallback.
+NEW IN THIS VERSION
+--------------------
+  • LangChain + ChromaDB RAG — documents are chunked and embedded for semantic
+    retrieval; the top-6 relevant chunks are passed to the LLM instead of the
+    full document text.  Falls back to full-text mode if ChromaDB is unavailable.
+  • Model selector — choose Gemini 2.5 Flash or DeepSeek Chat (via OpenRouter)
+    for Q&A and summaries.  Extraction always uses Gemini (PDF vision).
+  • SQLite persistence — save extracted financials to a local database and load
+    them back in future sessions without re-uploading documents.
 """
 
 from dotenv import load_dotenv
 load_dotenv()
 
-
 import streamlit as st
-import sys, os
+import sys, os, importlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Force-reload rag_engine if Streamlit's module cache has the old version
+# (no build_vector_store means it was cached before the LangChain upgrade)
+if 'rag_engine' in sys.modules and not hasattr(sys.modules['rag_engine'], 'build_vector_store'):
+    importlib.reload(sys.modules['rag_engine'])
 
 from rag_engine import (
     extract_text_from_pdf_bytes,
@@ -49,8 +32,11 @@ from rag_engine import (
     extract_financials_from_pdf,
     ask_question_about_documents,
     summarize_practice_documents,
+    build_vector_store,
+    validate_extraction,
     DAP_FIELD_MAP,
 )
+from db import save_financials, load_financials, list_saved_practices, delete_practice
 
 st.set_page_config(page_title="Document Q&A | Daplink", page_icon="📄", layout="wide")
 
@@ -59,20 +45,85 @@ st.markdown("""
      padding: 2rem; border-radius: 12px; margin-bottom: 1.5rem;">
   <h1 style="color:white; margin:0; font-size:2rem;">📄 Document Q&A + Auto-Extract</h1>
   <p style="color:rgba(255,255,255,0.85); margin:0.5rem 0 0 0;">
-    Upload tax returns or P&L statements. Ask questions or auto-extract financials into the valuation form.
+    Upload tax returns or P&amp;L statements. Ask questions or auto-extract financials into the valuation form.
   </p>
 </div>
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
+# Sidebar — model selector
+# ─────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("### AI Model")
+    model_name = st.selectbox(
+        "LLM for Q&A & Summaries",
+        ["gemini", "deepseek"],
+        format_func=lambda x: (
+            "Gemini 2.5 Flash" if x == "gemini" else "DeepSeek Chat (OpenRouter)"
+        ),
+        key="rag_model_selector",
+    )
+    if model_name == "deepseek" and not os.environ.get("OPENROUTER_API_KEY"):
+        st.warning("Set OPENROUTER_API_KEY in .env to use DeepSeek.")
+    if model_name == "gemini" and not os.environ.get("GEMINI_API_KEY"):
+        st.warning("Set GEMINI_API_KEY in .env to use Gemini.")
+
+    st.caption("Extraction always uses Gemini (PDF vision).")
+
+    st.divider()
+
+    # RAG status indicator
+    vs = st.session_state.get("vector_store")
+    if vs is not None:
+        st.success("ChromaDB index active")
+        st.caption("Semantic retrieval enabled")
+    else:
+        st.info("Full-text mode")
+        st.caption("Upload docs to build index")
+
+# ─────────────────────────────────────────────
 # Session state init
 # ─────────────────────────────────────────────
 if "docs" not in st.session_state:
-    st.session_state["docs"] = []          # list of {label, text, year}
+    st.session_state["docs"] = []
 if "chat_history" not in st.session_state:
     st.session_state["chat_history"] = []
 if "prefilled_financials" not in st.session_state:
     st.session_state["prefilled_financials"] = {}
+if "vector_store" not in st.session_state:
+    st.session_state["vector_store"] = None
+if "vector_store_key" not in st.session_state:
+    st.session_state["vector_store_key"] = ()
+
+# ─────────────────────────────────────────────
+# Load from database (SQLite)
+# ─────────────────────────────────────────────
+saved = list_saved_practices()
+if saved:
+    with st.expander("💾 Load Saved Financials from Database", expanded=False):
+        st.caption(f"{len(saved)} saved practice/year record(s) in local database.")
+        options = [
+            f"{r['practice_name']} — {r['tax_year']} ({r['field_count']} fields, saved {r['last_updated'][:10]})"
+            for r in saved
+        ]
+        selected_idx = st.selectbox("Select a record to load", range(len(options)),
+                                    format_func=lambda i: options[i], key="db_load_select")
+        col_load, col_del = st.columns(2)
+        if col_load.button("Load into Valuation Form", key="db_load_btn"):
+            rec = saved[selected_idx]
+            fields = load_financials(rec["practice_name"], rec["tax_year"])
+            st.session_state["prefilled_financials"][rec["tax_year"]] = fields
+            st.success(
+                f"Loaded {len(fields)} fields for {rec['practice_name']} "
+                f"({rec['tax_year']}) — go to the Valuation page."
+            )
+        if col_del.button("Delete Record", key="db_delete_btn"):
+            rec = saved[selected_idx]
+            delete_practice(rec["practice_name"], rec["tax_year"])
+            st.success(f"Deleted {rec['practice_name']} {rec['tax_year']}.")
+            st.rerun()
+
+st.divider()
 
 # ─────────────────────────────────────────────
 # Document upload area
@@ -100,7 +151,8 @@ with col_meta:
 
 # Text paste fallback
 with st.expander("Or paste document text directly"):
-    pasted_text = st.text_area("Paste text here", height=200, placeholder="Paste P&L or tax return text...")
+    pasted_text = st.text_area("Paste text here", height=200,
+                               placeholder="Paste P&L or tax return text...")
     paste_label = st.text_input("Label for pasted text", f"{doc_year} Pasted Document")
     if st.button("Add Pasted Text") and pasted_text:
         st.session_state["docs"].append({
@@ -115,7 +167,7 @@ if uploaded_files:
     for f in uploaded_files:
         label = f"{doc_year} — {f.name}"
         if any(d["label"] == label for d in st.session_state["docs"]):
-            continue   # already added
+            continue
         raw_bytes = f.read()
         if f.name.endswith(".pdf"):
             text = extract_text_from_pdf_bytes(raw_bytes)
@@ -123,8 +175,8 @@ if uploaded_files:
             try:
                 import docx
                 from io import BytesIO
-                doc = docx.Document(BytesIO(raw_bytes))
-                text = "\n".join(p.text for p in doc.paragraphs)
+                doc_obj = docx.Document(BytesIO(raw_bytes))
+                text = "\n".join(p.text for p in doc_obj.paragraphs)
             except Exception:
                 text = raw_bytes.decode("utf-8", errors="ignore")
         else:
@@ -135,7 +187,11 @@ if uploaded_files:
             "text": text,
             "year": doc_year,
             "raw_bytes": raw_bytes if f.name.endswith(".pdf") else None,
-            "form_type": "1120s" if "1120S" in doc_type else "1065" if "1065" in doc_type else "pl",
+            "form_type": (
+                "1120s" if "1120S" in doc_type
+                else "1065" if "1065" in doc_type
+                else "pl"
+            ),
         })
         st.success(f"Loaded: {label} ({len(text):,} chars extracted)")
 
@@ -147,12 +203,35 @@ if st.session_state["docs"]:
         col_doc.markdown(f"- {doc['label']} ({len(doc['text']):,} chars)")
         if col_rm.button("Remove", key=f"rm_{i}"):
             st.session_state["docs"].pop(i)
+            st.session_state["vector_store"] = None
+            st.session_state["vector_store_key"] = ()
+            st.session_state["chat_history"] = []
             st.rerun()
 
     if st.button("Clear All Documents"):
         st.session_state["docs"] = []
         st.session_state["chat_history"] = []
+        st.session_state["vector_store"] = None
+        st.session_state["vector_store_key"] = ()
         st.rerun()
+
+# ─────────────────────────────────────────────
+# Build / rebuild ChromaDB vector store
+# ─────────────────────────────────────────────
+if st.session_state["docs"]:
+    current_key = tuple(d["label"] for d in st.session_state["docs"])
+    if current_key != st.session_state.get("vector_store_key"):
+        with st.spinner("Building semantic search index (ChromaDB)..."):
+            vs = build_vector_store(
+                [d["text"] for d in st.session_state["docs"]],
+                [d["label"] for d in st.session_state["docs"]],
+            )
+        st.session_state["vector_store"] = vs
+        st.session_state["vector_store_key"] = current_key
+        if vs is not None:
+            st.toast("ChromaDB index ready — semantic retrieval active.", icon="🔍")
+        else:
+            st.toast("Full-text mode (set GEMINI_API_KEY to enable semantic search).", icon="📄")
 
 # ─────────────────────────────────────────────
 # AUTO-EXTRACT
@@ -164,10 +243,19 @@ st.caption("Gemini reads the uploaded document and extracts all 28 DAP expense f
 if not st.session_state["docs"]:
     st.info("Upload a document above to enable auto-extraction.")
 else:
-    extract_doc = st.selectbox(
-        "Select document to extract from",
-        [d["label"] for d in st.session_state["docs"]],
-    )
+    extract_col, name_col = st.columns([2, 1])
+    with extract_col:
+        extract_doc = st.selectbox(
+            "Select document to extract from",
+            [d["label"] for d in st.session_state["docs"]],
+        )
+    with name_col:
+        practice_name_input = st.text_input(
+            "Practice name (for database)",
+            value=extract_doc.split("—")[-1].strip().replace(".pdf", "").replace(".docx", "")
+            if st.session_state["docs"] else "My Practice",
+            help="Used as the key when saving to the local SQLite database.",
+        )
 
     if st.button("🔍 Extract Financials", type="primary"):
         doc = next(d for d in st.session_state["docs"] if d["label"] == extract_doc)
@@ -183,8 +271,6 @@ else:
                 st.session_state["prefilled_financials"][year] = fields
                 st.success(f"Extracted {len(fields)} fields for tax year {year}.")
 
-                # Validate the extraction and surface any warnings
-                from rag_engine import validate_extraction
                 warnings = validate_extraction(fields)
                 for w in warnings:
                     st.warning(f"⚠ {w}")
@@ -196,10 +282,18 @@ else:
                 col_a, col_b = st.columns(2)
                 items = list(fields.items())
                 for i, (k, v) in enumerate(items):
-                    label = DAP_FIELD_MAP.get(k, {}).get("label", k)
-                    (col_a if i % 2 == 0 else col_b).metric(label, f"${v:,.0f}")
+                    lbl = DAP_FIELD_MAP.get(k, {}).get("label", k)
+                    (col_a if i % 2 == 0 else col_b).metric(lbl, f"${v:,.0f}")
 
                 st.info("Go to the **Valuation** page — these values are now pre-loaded.")
+
+                # Save to SQLite
+                save_financials(practice_name_input, year, fields)
+                st.success(
+                    f"Saved to database as **{practice_name_input} / {year}**. "
+                    "Load it again next session from the 'Load Saved Financials' panel above."
+                )
+
             except Exception as e:
                 st.error(f"Extraction failed: {e}")
                 st.caption("Make sure GEMINI_API_KEY is set in your .env file.")
@@ -210,19 +304,27 @@ else:
 st.divider()
 st.markdown("### 3. Ask Questions About Your Documents")
 
+model_label = "Gemini 2.5 Flash" if model_name == "gemini" else "DeepSeek Chat"
+vs_active = st.session_state.get("vector_store") is not None
+rag_badge = "🔍 ChromaDB RAG" if vs_active else "📄 Full-text"
+st.caption(f"Model: **{model_label}** · Retrieval: **{rag_badge}**")
+
 if not st.session_state["docs"]:
     st.info("Upload documents above to start asking questions.")
 else:
-    # Show auto-summary on first load
+    # Auto-summary on first load
     if not st.session_state["chat_history"]:
         if st.button("📋 Summarize Uploaded Documents"):
-            with st.spinner("Summarizing..."):
+            with st.spinner(f"Summarizing with {model_label}..."):
                 try:
                     summary = summarize_practice_documents(
                         [d["text"] for d in st.session_state["docs"]],
                         [d["label"] for d in st.session_state["docs"]],
+                        model_name=model_name,
                     )
-                    st.session_state["chat_history"].append({"role": "model", "content": summary})
+                    st.session_state["chat_history"].append(
+                        {"role": "model", "content": summary}
+                    )
                 except Exception as e:
                     st.error(f"Summarization failed: {e}")
 
@@ -257,20 +359,26 @@ else:
             st.markdown(user_input)
 
         with st.chat_message("assistant"):
-            with st.spinner("Reading documents..."):
+            with st.spinner(f"Retrieving context & querying {model_label}..."):
                 try:
                     answer = ask_question_about_documents(
                         user_input,
                         [d["text"] for d in st.session_state["docs"]],
                         [d["label"] for d in st.session_state["docs"]],
                         chat_history=st.session_state["chat_history"][:-1],
+                        model_name=model_name,
+                        vector_store=st.session_state.get("vector_store"),
                     )
                     st.markdown(answer)
-                    st.session_state["chat_history"].append({"role": "model", "content": answer})
+                    st.session_state["chat_history"].append(
+                        {"role": "model", "content": answer}
+                    )
                 except Exception as e:
-                    err = f"Error: {e}. Check that GEMINI_API_KEY is set."
+                    err = f"Error: {e}. Check API keys in .env."
                     st.error(err)
-                    st.session_state["chat_history"].append({"role": "model", "content": err})
+                    st.session_state["chat_history"].append(
+                        {"role": "model", "content": err}
+                    )
 
     if st.session_state["chat_history"]:
         if st.button("Clear Chat"):

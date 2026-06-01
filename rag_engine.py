@@ -2,40 +2,43 @@
 rag_engine.py
 -------------
 Document ingestion and RAG (Retrieval-Augmented Generation) layer.
-Powered by Gemini 2.5 Flash via the google-genai SDK.
 
-TWO MODES:
-  1. AUTO-EXTRACT  — upload a tax return PDF or P&L and we extract the 28
-                     DAP Mapping expense fields automatically using Gemini.
-                     Returns a dict that pre-populates the valuation form.
-  2. Q&A           — after ingesting one or more documents, ask free-form
-                     questions ("What was lab fee % in 2022?", "Is the
-                     collection rate healthy?") and get cited answers.
+MODELS SUPPORTED
+----------------
+  • Gemini 2.5 Flash / Flash-Lite  — via google-generativeai SDK (GEMINI_API_KEY)
+  • DeepSeek Chat                  — via OpenRouter OpenAI-compatible API
+                                     (OPENROUTER_API_KEY)
 
-DOCUMENT TYPES SUPPORTED:
-  - IRS Form 1120S (S-Corp tax return — most common for dental practices)
-  - IRS Form 1065  (Partnership return)
-  - QuickBooks P&L export (PDF or DOCX)
-  - Patterson/Eaglesoft PMS Practice Analysis report (PDF)
+RAG LAYER (LangChain + ChromaDB)
+---------------------------------
+  build_vector_store() splits documents into 1 000-char chunks, embeds them with
+  Google text-embedding-004, and stores them in an in-memory ChromaDB collection.
+  ask_question_about_documents() retrieves the top-6 most relevant chunks via
+  similarity search and passes only those to the LLM, instead of stuffing the
+  entire document into the prompt.  Falls back to full-text mode if ChromaDB
+  or the embedding API is unavailable.
+
+TWO EXTRACTION MODES (unchanged)
+----------------------------------
+  1. AUTO-EXTRACT  — extract_financials_from_pdf / extract_financials_from_text
+                     Always uses Gemini (PDF vision is a Gemini-native capability).
+  2. Q&A           — ask_question_about_documents  (now RAG-backed when possible)
+
+DOCUMENT TYPES SUPPORTED
+--------------------------
+  - IRS Form 1120S / 1065 (PDF)
+  - QuickBooks P&L (PDF or DOCX)
+  - Patterson/Eaglesoft PMS Practice Analysis (PDF)
   - Any PDF or text financial document
 
-FIELD MAPPING:
-  The DAP Mapping from DAP_Mapping.xlsx maps each expense category to its
-  IRS form line number. Gemini is prompted with those line numbers so it
-  can locate the right field even in a scanned PDF.
-
-HOW TO TEST:
-  python rag_engine.py
-  → runs a demo extraction on the SDE_Alg.docx text (no PDF needed)
-  → prints the extracted fields to console
-
-  For real testing: call extract_financials_from_pdf(pdf_bytes, year)
-  with any dental practice tax return PDF.
+FIELD MAPPING
+-------------
+  DAP_FIELD_MAP maps each expense category to its IRS form line number so
+  Gemini knows exactly where to look in a scanned PDF.
 """
 
 from dotenv import load_dotenv
 load_dotenv()
-
 
 import os
 import json
@@ -51,7 +54,7 @@ except ImportError:
 
 # ---------------------------------------------------------------------------
 # DAP Mapping — expense categories and their IRS form line numbers
-# Sourced from DAP_Mapping.xlsx (the field mapping file uploaded to the project)
+# Sourced from DAP_Mapping.xlsx
 # ---------------------------------------------------------------------------
 
 DAP_FIELD_MAP = {
@@ -101,11 +104,10 @@ DAP_FIELD_MAP = {
 
 def build_extraction_prompt(year: int, form_type: str = "1120s") -> str:
     """
-    Build the Gemini prompt for extracting financial fields from a tax return
-    or P&L document. Includes the IRS line numbers from DAP_FIELD_MAP so the
-    model knows exactly where to look.
+    Build the LLM prompt for extracting financial fields from a tax return or P&L.
+    Includes IRS line numbers from DAP_FIELD_MAP so the model knows where to look.
 
-    form_type: "1120s", "1065", or "pl" (profit & loss)
+    form_type: "1120s", "1065", or "pl"
     """
     line_key = f"{form_type}_line"
     field_lines = []
@@ -149,11 +151,11 @@ Document content follows:
 
 
 # ---------------------------------------------------------------------------
-# Gemini API calls
+# LLM clients
 # ---------------------------------------------------------------------------
 
 def _get_gemini_client():
-    """Initialize Gemini client. Reads GEMINI_API_KEY from environment."""
+    """Gemini 2.5 Flash Lite at temp=0.1 — used for extraction accuracy."""
     if not GENAI_AVAILABLE:
         raise ImportError("google-generativeai not installed. Run: pip install google-generativeai")
     api_key = os.environ.get("GEMINI_API_KEY", "")
@@ -162,29 +164,112 @@ def _get_gemini_client():
     genai.configure(api_key=api_key)
     return genai.GenerativeModel(
         "gemini-2.5-flash-lite",
-        generation_config={"temperature": 0.1},   # low temp for extraction accuracy
+        generation_config={"temperature": 0.1},
     )
 
 
-def validate_extraction(fields: dict) -> list[str]:
-    """
-    Sanity-check an extraction result and return a list of human-readable
-    warnings. Catches the common failure mode where the same dollar value
-    gets copied across many different expense categories (a sign the model
-    grabbed the Line 20 "Other Deductions" total instead of itemized values).
+def _get_gemini_flash():
+    """Gemini 2.5 Flash — used for Q&A, summaries, and market analysis."""
+    if not GENAI_AVAILABLE:
+        raise ImportError("google-generativeai not installed.")
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY not set.")
+    genai.configure(api_key=api_key)
+    return genai.GenerativeModel("gemini-2.5-flash")
 
-    HOW TO TEST:
-      bad = {"advertising": 237299.0, "insurance": 237299.0, "lab_fees": 237299.0}
-      warnings = validate_extraction(bad)
-      print(warnings)   # should warn about the repeated 237,299 value
+
+def _call_deepseek(messages: list, temperature: float = 0.3) -> str:
+    """
+    Call DeepSeek Chat via OpenRouter's OpenAI-compatible API.
+    Requires OPENROUTER_API_KEY in environment.
+    """
+    from openai import OpenAI
+    api_key = os.environ.get("OPENROUTER_API_KEY", "")
+    if not api_key:
+        raise ValueError("OPENROUTER_API_KEY not set in .env")
+    client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=api_key,
+        default_headers={
+            "HTTP-Referer": "https://daplink.ai",
+            "X-Title": "Daplink Dental Valuation",
+        },
+    )
+    response = client.chat.completions.create(
+        model="deepseek/deepseek-chat",
+        messages=messages,
+        temperature=temperature,
+    )
+    return response.choices[0].message.content
+
+
+# ---------------------------------------------------------------------------
+# LangChain + ChromaDB vector store
+# ---------------------------------------------------------------------------
+
+class _LocalEmbeddings:
+    """
+    Wraps ChromaDB's built-in ONNX MiniLM-L6-v2 embedding function in a
+    LangChain-compatible Embeddings interface.  Runs locally — no API key needed.
+    The model (~22 MB) is downloaded once and cached by ChromaDB on first use.
+    """
+
+    def __init__(self):
+        from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+        self._fn = DefaultEmbeddingFunction()
+
+    def embed_documents(self, texts: list) -> list:
+        return [v.tolist() for v in self._fn(texts)]
+
+    def embed_query(self, text: str) -> list:
+        return self._fn([text])[0].tolist()
+
+
+def build_vector_store(document_texts: list, document_labels: list):
+    """
+    Chunk documents with RecursiveCharacterTextSplitter (1 000 chars / 150 overlap),
+    embed with ChromaDB's built-in ONNX MiniLM-L6-v2 (runs locally, no API key),
+    and store in an in-memory ChromaDB collection via LangChain.
+
+    Returns a LangChain Chroma object (has .as_retriever()), or None if the
+    required packages are missing.
+    """
+    try:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+        from langchain_core.documents import Document as LCDocument
+        from langchain_chroma import Chroma
+
+        splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+
+        lc_docs = []
+        for label, text in zip(document_labels, document_texts):
+            for chunk in splitter.split_text(text):
+                lc_docs.append(LCDocument(page_content=chunk, metadata={"source": label}))
+
+        if not lc_docs:
+            return None
+
+        return Chroma.from_documents(lc_docs, _LocalEmbeddings())
+
+    except Exception:
+        return None  # graceful degradation — callers fall back to full-text mode
+
+
+# ---------------------------------------------------------------------------
+# Extraction validation
+# ---------------------------------------------------------------------------
+
+def validate_extraction(fields: dict) -> list:
+    """
+    Sanity-check an extraction result. Returns a list of human-readable warnings.
+    Catches the common failure where the Line 20 total is copied across many fields.
     """
     warnings = []
 
-    # Expense fields only (exclude revenue/income/refunds)
     skip = {"gross_revenue", "patient_refunds", "reported_net_income"}
     expense_vals = {k: v for k, v in fields.items() if k not in skip and v > 0}
 
-    # Count how often each value appears
     from collections import Counter
     value_counts = Counter(round(v, 2) for v in expense_vals.values())
     for val, count in value_counts.items():
@@ -196,7 +281,6 @@ def validate_extraction(fields: dict) -> list[str]:
                 f"total was copied instead of itemized values. Re-check these."
             )
 
-    # Net income sanity: revenue minus total expenses should be in the ballpark
     rev = fields.get("gross_revenue", 0) - fields.get("patient_refunds", 0)
     if rev > 0:
         total_exp = sum(expense_vals.values())
@@ -209,30 +293,25 @@ def validate_extraction(fields: dict) -> list[str]:
     return warnings
 
 
+# ---------------------------------------------------------------------------
+# Financial extraction (Gemini-only — PDF vision is a Gemini native feature)
+# ---------------------------------------------------------------------------
+
 def extract_financials_from_text(
     text: str,
     year: int,
     form_type: str = "1120s",
 ) -> dict:
     """
-    Extract financial fields from plain text (already-extracted PDF text).
-
-    Returns dict with field names matching YearFinancials dataclass fields.
-    All values are floats.
-
-    HOW TO TEST:
-      text = open("my_pl.txt").read()
-      fields = extract_financials_from_text(text, 2023)
-      print(fields["gross_revenue"])
+    Extract financial fields from plain text using Gemini.
+    Returns dict of {field_name: float} matching DAP_FIELD_MAP keys.
     """
     model = _get_gemini_client()
     prompt = build_extraction_prompt(year, form_type) + text
     response = model.generate_content(prompt)
     raw = response.text.strip()
-    # Strip any accidental markdown fences
     raw = re.sub(r"```(?:json)?", "", raw).strip().rstrip("`").strip()
     data = json.loads(raw)
-    # Ensure all values are floats
     return {k: float(v) for k, v in data.items() if k in DAP_FIELD_MAP}
 
 
@@ -242,21 +321,14 @@ def extract_financials_from_pdf(
     form_type: str = "1120s",
 ) -> dict:
     """
-    Extract financial fields from a PDF file (bytes).
-    Sends the PDF directly to Gemini as a file part.
-
-    HOW TO TEST:
-      with open("tax_return.pdf", "rb") as f:
-          fields = extract_financials_from_pdf(f.read(), 2023)
-      print(fields)
+    Extract financial fields from a PDF using Gemini's native file vision.
+    Sends the PDF as base64 inline data — works on scanned/image-based PDFs.
+    Returns dict of {field_name: float} matching DAP_FIELD_MAP keys.
     """
-    import google.generativeai as genai_module
+    import base64
 
     model = _get_gemini_client()
     prompt = build_extraction_prompt(year, form_type)
-
-    # Upload PDF as inline data
-    import base64
     pdf_b64 = base64.b64encode(pdf_bytes).decode()
 
     response = model.generate_content([
@@ -274,103 +346,204 @@ def extract_financials_from_pdf(
     return {k: float(v) for k, v in data.items() if k in DAP_FIELD_MAP}
 
 
-def ask_question_about_documents(
-    question: str,
-    document_texts: list[str],
-    document_labels: list[str],
-    chat_history: Optional[list] = None,
-) -> str:
-    """
-    Free-form Q&A over one or more uploaded practice documents.
-    This is the RAG page chat interface.
+# ---------------------------------------------------------------------------
+# Document Q&A  (LangChain RAG + model selector)
+# ---------------------------------------------------------------------------
 
-    INPUTS:
-      question         — user's question in plain English
-      document_texts   — list of extracted text strings (one per document)
-      document_labels  — list of human-readable labels ("2022 Tax Return", etc.)
-      chat_history     — list of {"role": "user"|"model", "content": str} dicts
-                         for multi-turn conversation
-
-    RETURNS: Gemini's answer as a string.
-
-    HOW TO TEST:
-      texts = ["Net revenue: $1,049,555. Lab fees: $76,114. Staff salaries: $224,048."]
-      labels = ["2021 P&L"]
-      answer = ask_question_about_documents("What is the lab fee as a percent of revenue?", texts, labels)
-      print(answer)  # should say ~7.3%
-    """
-    model = _get_gemini_client()
-
-    # Build context block
-    context_parts = []
-    for label, text in zip(document_labels, document_texts):
-        context_parts.append(f"=== {label} ===\n{text[:8000]}\n")   # cap per-doc at 8K chars
-    context = "\n".join(context_parts)
-
-    system_prompt = f"""You are a dental practice financial analyst assistant for Daplink.ai.
-You have access to the following practice documents:
-
-{context}
-
-Answer questions accurately and concisely. When citing numbers, reference which document and year they come from.
-If you calculate percentages or derived figures, show the calculation.
-If something is not in the documents, say so clearly — do not invent numbers.
-Industry benchmarks for reference:
+_BENCHMARKS = """Industry benchmarks for reference:
   - Staff salaries: 25–30% of revenue
   - Occupancy (rent + utilities): 6–10%
   - Dental supplies: 5–8%
   - Lab fees: 5–10%
   - Advertising/marketing: 2–5%
   - Hygiene production: 20–30% of total production
-  - Profitability (pre-doctor comp): 30–40%
-"""
+  - Profitability (pre-doctor comp): 30–40%"""
 
-    # Multi-turn: build conversation
+
+def ask_question_about_documents(
+    question: str,
+    document_texts: list,
+    document_labels: list,
+    chat_history: Optional[list] = None,
+    model_name: str = "gemini",
+    vector_store=None,
+) -> str:
+    """
+    Free-form Q&A over uploaded practice documents.
+
+    If vector_store (a Chroma object from build_vector_store) is provided, the
+    function retrieves the 6 most relevant chunks via semantic similarity search
+    and passes only those to the LLM.  Without a vector_store it falls back to
+    stuffing the first 8 000 chars of each document — the original behaviour.
+
+    Parameters
+    ----------
+    question        : user's question in plain English
+    document_texts  : list of full document text strings
+    document_labels : human-readable labels per document
+    chat_history    : list of {"role": "user"|"model", "content": str} dicts
+    model_name      : "gemini" (default) or "deepseek"
+    vector_store    : optional Chroma instance from build_vector_store()
+    """
+    # --- Build context via RAG or full-text fallback ---
+    if vector_store is not None:
+        try:
+            retriever = vector_store.as_retriever(search_kwargs={"k": 6})
+            relevant = retriever.invoke(question)
+            context_parts = [
+                f"[{d.metadata.get('source', 'Document')}]\n{d.page_content}"
+                for d in relevant
+            ]
+            context = "\n\n".join(context_parts)
+        except Exception:
+            # Fall back if retriever errors
+            context_parts = [
+                f"=== {label} ===\n{text[:8000]}"
+                for label, text in zip(document_labels, document_texts)
+            ]
+            context = "\n".join(context_parts)
+    else:
+        context_parts = [
+            f"=== {label} ===\n{text[:8000]}"
+            for label, text in zip(document_labels, document_texts)
+        ]
+        context = "\n".join(context_parts)
+
+    system_prompt = (
+        "You are a dental practice financial analyst assistant for Daplink.ai.\n"
+        "You have access to the following practice documents:\n\n"
+        f"{context}\n\n"
+        "Answer questions accurately and concisely. When citing numbers, reference "
+        "which document and year they come from.\n"
+        "If you calculate percentages or derived figures, show the calculation.\n"
+        "If something is not in the documents, say so clearly — do not invent numbers.\n"
+        f"{_BENCHMARKS}\n"
+    )
+
+    if model_name == "deepseek":
+        messages = [{"role": "system", "content": system_prompt}]
+        if chat_history:
+            for msg in chat_history[-10:]:
+                role = "assistant" if msg["role"] == "model" else "user"
+                messages.append({"role": role, "content": msg["content"]})
+        messages.append({"role": "user", "content": question})
+        return _call_deepseek(messages)
+
+    # --- Gemini path ---
+    model = _get_gemini_flash()
     contents = []
     if chat_history:
-        for msg in chat_history[-10:]:   # last 10 turns max
-            contents.append({
-                "role": msg["role"],
-                "parts": [msg["content"]],
-            })
-
+        for msg in chat_history[-10:]:
+            contents.append({"role": msg["role"], "parts": [msg["content"]]})
     contents.append({
         "role": "user",
         "parts": [system_prompt + "\n\nUser question: " + question],
     })
-
-    response = model.generate_content(contents)
-    return response.text
+    return model.generate_content(contents).text
 
 
 def summarize_practice_documents(
-    document_texts: list[str],
-    document_labels: list[str],
+    document_texts: list,
+    document_labels: list,
+    model_name: str = "gemini",
 ) -> str:
     """
-    Generate a plain-English summary of the uploaded practice documents.
-    Called automatically when documents are first uploaded to give the user
-    an orientation before they start asking questions.
+    Generate a 3–5 bullet plain-English summary of uploaded practice documents.
+    Called automatically when documents are first loaded.
 
-    HOW TO TEST:
-      summary = summarize_practice_documents(["Revenue: $1M, Net income: $400K"], ["2023 P&L"])
-      print(summary)
+    model_name: "gemini" (default) or "deepseek"
     """
-    model = _get_gemini_client()
-
-    context_parts = []
-    for label, text in zip(document_labels, document_texts):
-        context_parts.append(f"=== {label} ===\n{text[:6000]}\n")
+    context_parts = [
+        f"=== {label} ===\n{text[:6000]}"
+        for label, text in zip(document_labels, document_texts)
+    ]
     context = "\n".join(context_parts)
 
-    prompt = f"""You are a dental practice financial analyst. Summarize the following practice documents in 3–5 concise bullet points. Focus on: revenue trend, profitability, any notable expenses, and the overall financial health signal. Use dollar amounts where available.
+    prompt = (
+        "You are a dental practice financial analyst. Summarize the following "
+        "practice documents in 3–5 concise bullet points. Focus on: revenue trend, "
+        "profitability, any notable expenses, and the overall financial health signal. "
+        "Use dollar amounts where available.\n\n"
+        f"{context}\n\n"
+        "Summary (bullet points only, no headers):"
+    )
 
-{context}
+    if model_name == "deepseek":
+        return _call_deepseek([{"role": "user", "content": prompt}])
 
-Summary (bullet points only, no headers):"""
+    return _get_gemini_flash().generate_content(prompt).text
 
-    response = model.generate_content(prompt)
-    return response.text
+
+# ---------------------------------------------------------------------------
+# Market intelligence helpers (used by pages/4_Market_Trends.py)
+# ---------------------------------------------------------------------------
+
+_MARKET_SYSTEM = (
+    "You are a dental practice M&A analyst for Daplink.ai. "
+    "Answer concisely with data where possible.\n"
+    "Industry benchmarks: FFS practices sell at 70–85% of revenue. "
+    "Typical SDE multiple: 1.5–2.5x. Cap rate: 20%."
+)
+
+
+def analyze_market_trends(headlines_text: str, model_name: str = "gemini") -> str:
+    """
+    Analyze a block of dental industry headlines and return valuation impact summary.
+    model_name: "gemini" or "deepseek"
+    """
+    prompt = (
+        "You are a dental practice M&A analyst for Daplink.ai.\n"
+        "Analyze the following recent dental industry headlines and answer:\n"
+        "1. What are the 2–3 dominant themes for dental practice buyers and sellers right now?\n"
+        "2. How are these trends likely to affect practice valuations in the next 6–12 months?\n"
+        "3. What should a practice owner do RIGHT NOW to maximize their exit value?\n\n"
+        "Be specific, cite the headlines where relevant, and keep the response under 300 words.\n\n"
+        f"Headlines:\n{headlines_text}"
+    )
+
+    if model_name == "deepseek":
+        return _call_deepseek([
+            {"role": "system", "content": _MARKET_SYSTEM},
+            {"role": "user", "content": prompt},
+        ])
+
+    return _get_gemini_flash().generate_content(prompt).text
+
+
+def market_chat_response(
+    question: str,
+    news_context: str,
+    history: Optional[list] = None,
+    model_name: str = "gemini",
+) -> str:
+    """
+    Multi-turn market intelligence chat.
+    news_context: newline-joined headline strings
+    history: list of {"role": "user"|"model", "content": str}
+    model_name: "gemini" or "deepseek"
+    """
+    system = (
+        f"{_MARKET_SYSTEM}\n\n"
+        f"Current market headlines for context:\n{news_context}"
+    )
+
+    if model_name == "deepseek":
+        messages = [{"role": "system", "content": system}]
+        if history:
+            for msg in (history or [])[-8:]:
+                role = "assistant" if msg["role"] == "model" else "user"
+                messages.append({"role": role, "content": msg["content"]})
+        messages.append({"role": "user", "content": question})
+        return _call_deepseek(messages)
+
+    # Gemini
+    model = _get_gemini_flash()
+    contents = []
+    if history:
+        for msg in (history or [])[-8:]:
+            contents.append({"role": msg["role"], "parts": [msg["content"]]})
+    contents.append({"role": "user", "parts": [system + "\n\n" + question]})
+    return model.generate_content(contents).text
 
 
 # ---------------------------------------------------------------------------
@@ -380,12 +553,7 @@ Summary (bullet points only, no headers):"""
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
     """
     Extract raw text from a PDF using pdfminer (no AI).
-    Used as fallback or pre-processing step before sending to Gemini.
-
-    HOW TO TEST:
-      with open("my_doc.pdf", "rb") as f:
-          text = extract_text_from_pdf_bytes(f.read())
-      print(text[:500])
+    Used as fallback or pre-processing step.
     """
     try:
         from pdfminer.high_level import extract_text_to_fp
@@ -395,9 +563,9 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
         extract_text_to_fp(io.BytesIO(pdf_bytes), out, laparams=LAParams())
         return out.getvalue()
     except ImportError:
-        # Fallback: try pypdf
         try:
             import pypdf
+            import io
             reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
             return "\n".join(page.extract_text() or "" for page in reader.pages)
         except Exception:
@@ -417,5 +585,7 @@ if __name__ == "__main__":
     print("\nField map has", len(DAP_FIELD_MAP), "mapped fields")
     print("\nTo test full extraction, set GEMINI_API_KEY and call:")
     print("  extract_financials_from_text(your_pl_text, 2023)")
-    print("\nTo test Q&A, call:")
-    print("  ask_question_about_documents('What is lab fee %?', [text], ['2023 P&L'])")
+    print("\nTo test Q&A with RAG, call:")
+    print("  vs = build_vector_store([text], ['2023 P&L'])")
+    print("  ask_question_about_documents('What is lab fee %?', [text], ['2023 P&L'], vector_store=vs)")
+    print("\nTo test DeepSeek, set OPENROUTER_API_KEY and pass model_name='deepseek'")
